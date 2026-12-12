@@ -24,3 +24,16 @@ jobs:
       - run: npm run check
       - run: npm test
       - run: node src/cli.js inspect --json
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - run: docker build --build-arg VERSION=test -t netscope-probe:ci .
+      - name: Smoke test container
+        run: |
+          set -euo pipefail
+          docker run -d --name netscope-ci -p 127.0.0.1:8080:8080 netscope-probe:ci
+          trap 'docker logs netscope-ci; docker rm -f netscope-ci' EXIT
+          curl --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health | jq -e '.status == "ok" and .version == "test"'
