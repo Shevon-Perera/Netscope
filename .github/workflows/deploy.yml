@@ -42,14 +42,25 @@ jobs:
       - name: Build and test image before publishing
         run: |
           set -euo pipefail
+
           docker build --build-arg VERSION="$GITHUB_SHA" -t netscope-probe:build .
           docker run -d --name probe-smoke -p 127.0.0.1:8080:8080 netscope-probe:build
           trap 'docker logs probe-smoke; docker rm -f probe-smoke' EXIT
-          curl --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health | jq -e --arg sha "$GITHUB_SHA" '.status == "ok" and .version == $sha'
-      - uses: aws-actions/configure-aws-credentials@v6.3.2
-        with:
-          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
-          aws-region: ${{ vars.AWS_REGION }}
+
+          for attempt in $(seq 1 15); do
+            echo "Health check attempt $attempt"
+
+            if response=$(curl -fsS --connect-timeout 2 --max-time 3 http://127.0.0.1:8080/health) &&
+               jq -e --arg sha "$GITHUB_SHA" '.status == "ok" and .version == $sha' <<< "$response"; then
+              echo "Container is healthy"
+              exit 0
+            fi
+
+            sleep 1
+          done
+
+          echo "Container failed readiness checks"
+          exit 1
       - name: Publish versioned image and request verified deployment
         run: |
           set -euo pipefail

@@ -34,6 +34,21 @@ jobs:
       - name: Smoke test container
         run: |
           set -euo pipefail
+
           docker run -d --name netscope-ci -p 127.0.0.1:8080:8080 netscope-probe:ci
           trap 'docker logs netscope-ci; docker rm -f netscope-ci' EXIT
-          curl --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health | jq -e '.status == "ok" and .version == "test"'
+
+          for attempt in $(seq 1 15); do
+            echo "Health check attempt $attempt"
+
+            if response=$(curl -fsS --connect-timeout 2 --max-time 3 http://127.0.0.1:8080/health) &&
+               jq -e '.status == "ok" and .version == "test"' <<< "$response"; then
+              echo "Container is healthy"
+              exit 0
+            fi
+
+            sleep 1
+          done
+
+          echo "Container failed readiness checks"
+          exit 1
