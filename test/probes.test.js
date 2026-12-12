@@ -1,0 +1,11 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import net from 'node:net';
+import http from 'node:http';
+import {validHost,parseLinuxPing,ping,resolveHost,tcp,httpProbe} from '../src/core/probes.js';
+test('rejects command-like targets',()=>{for(const v of ['-c','a;ls','https://a',''])assert.equal(validHost(v),false);assert.equal(validHost('example.com'),true);assert.equal(validHost('::1'),true);});
+test('parses successful and lossy ping without treating loss as offline',async()=>{const text='64 bytes: time=2.2 ms\n2 packets transmitted, 1 received, 50% packet loss';assert.equal(parseLinuxPing(text).lossPct,50);const r=await ping('example.com',{platform:'linux',runner:async()=>({stdout:text})});assert.equal(r.status,'pass');assert.equal(r.evidence.rtt.avgMs,2.2);});
+test('unknown ping command failure is not a negative network finding',async()=>{assert.equal((await ping('example.com',{platform:'linux',runner:async()=>({stdout:'',code:'ENOENT'})})).status,'unknown');});
+test('Windows structured ping maps reply statuses',async()=>{const r=await ping('example.com',{platform:'win32',runner:async()=>({ok:true,stdout:JSON.stringify([{status:'Success',rtt:0},{status:'TimedOut',rtt:0}])})});assert.equal(r.evidence.received,1);assert.equal(r.evidence.rtt.avgMs,0);});
+test('DNS lookup success, literal skip and error',async()=>{assert.equal((await resolveHost('example.com',100,async()=>[{address:'192.0.2.1'}])).status,'pass');assert.equal((await resolveHost('127.0.0.1')).status,'skip');assert.equal((await resolveHost('example.com',100,async()=>{throw Object.assign(new Error(),{code:'ENOTFOUND'});})).status,'fail');});
+test('actual local TCP connect and HTTP failure response',async t=>{const server=http.createServer((req,res)=>{res.writeHead(503);res.end('unavailable');});await new Promise(r=>server.listen(0,'127.0.0.1',r));t.after(()=>new Promise(r=>server.close(r)));const port=server.address().port;assert.equal((await tcp('127.0.0.1',port)).status,'pass');const result=await httpProbe(`http://127.0.0.1:${port}`);assert.equal(result.status,'fail');assert.equal(result.evidence.responded,true);assert.equal(result.evidence.httpStatus,503);});
