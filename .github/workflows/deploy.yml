@@ -1,0 +1,79 @@
+name: Deliver and deploy probe to AWS
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: netscope-aws-demo
+  cancel-in-progress: false
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+      - run: npm ci
+      - run: npm run check
+      - run: npm test
+  deploy:
+    needs: verify
+    runs-on: ubuntu-latest
+    environment: demo
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      ECR_REPOSITORY: ${{ vars.ECR_REPOSITORY }}
+      INSTANCE_ID: ${{ vars.INSTANCE_ID }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Build and test image before publishing
+        run: |
+          set -euo pipefail
+          docker build --build-arg VERSION="$GITHUB_SHA" -t netscope-probe:build .
+          docker run -d --name probe-smoke -p 127.0.0.1:8080:8080 netscope-probe:build
+          trap 'docker logs probe-smoke; docker rm -f probe-smoke' EXIT
+          curl --fail --retry 15 --retry-connrefused --retry-delay 1 http://127.0.0.1:8080/health | jq -e --arg sha "$GITHUB_SHA" '.status == "ok" and .version == $sha'
+      - uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+      - name: Publish versioned image and request verified deployment
+        run: |
+          set -euo pipefail
+          [[ "$AWS_REGION" =~ ^[a-z0-9-]+$ && "$INSTANCE_ID" =~ ^i-[0-9a-f]+$ && "$ECR_REPOSITORY" =~ ^[a-z0-9._/-]+$ ]]
+          account=$(aws sts get-caller-identity --query Account --output text)
+          registry="$account.dkr.ecr.$AWS_REGION.amazonaws.com"
+          aws ecr get-login-password | docker login --username AWS --password-stdin "$registry"
+          trap 'docker logout "$registry" || true' EXIT
+          # Use a unique build tag, then deploy by immutable digest.
+          tag="$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          uri="$registry/$ECR_REPOSITORY"
+          docker tag netscope-probe:build "$uri:$tag"
+          docker push "$uri:$tag"
+          digest=$(aws ecr describe-images --repository-name "$ECR_REPOSITORY" --image-ids imageTag="$tag" --query 'imageDetails[0].imageDigest' --output text)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          script=$(base64 -w0 deploy/replace-container.sh)
+          cmd="printf '%s' '$script' | base64 -d | bash -s -- '$uri@$digest' '$AWS_REGION' '$GITHUB_SHA'"
+          params=$(jq -cn --arg cmd "$cmd" '{commands:[$cmd],executionTimeout:["300"]}')
+          id=$(aws ssm send-command --instance-ids "$INSTANCE_ID" --document-name AWS-RunShellScript --parameters "$params" --query 'Command.CommandId' --output text)
+          # Poll long enough for an image pull and smoke test; final success required.
+          for i in $(seq 1 60); do
+            status=$(aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE_ID" --query Status --output text 2>/dev/null || true)
+            case "$status" in Success|Failed|Cancelled|TimedOut|Cancelling) break;; esac
+            sleep 5
+          done
+          aws ssm get-command-invocation --command-id "$id" --instance-id "$INSTANCE_ID" --output json
+          [[ "$status" == Success ]]
