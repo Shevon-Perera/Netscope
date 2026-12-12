@@ -15,6 +15,7 @@ export function findings(results) {
   if(icmp?.status==='fail')out.push({code:'NO_ECHO',summary:'No ICMP echo reply observed. Filtering, loss or unreachability are possible.',next:'Compare TCP and HTTP results; do not conclude the host is offline.'});
   if(tcp?.status==='fail')out.push({code:'TCP_FAILED',summary:'TCP connection did not complete.',next:'Inspect destination port, service listener, firewall and route.'});
   if(http?.status==='fail')out.push({code:'HTTP_FAILED',summary:http.evidence.responded?'HTTP endpoint responded with an error status.':'HTTP exchange did not complete.',next:http.evidence.responded?'Check application or proxy logs.':'Inspect TLS, service configuration and connectivity.'});
+  if(results.some(r=>r.test==='gateway-icmp'&&r.status==='fail'))out.push({code:'GATEWAY_NO_ECHO',summary:'A configured default gateway did not return ICMP echo replies; forwarding may still work.',next:'Compare external connectivity and inspect the selected route.'});
   if(results.some(r=>r.status==='unknown'))out.push({code:'INCOMPLETE_EVIDENCE',summary:'Some checks could not be performed reliably.',next:'Review tool availability and rerun from the intended environment.'});
   if(!out.length)out.push({code:'NO_FAILURE_OBSERVED',summary:'No failure observed in the completed checks; this is not proof of overall network health.',next:'Repeat during the reported incident if intermittent.'});
   return out;
